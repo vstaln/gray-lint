@@ -12,9 +12,13 @@
 //! - `tool/after`  → shadcn then lens, chained: each sees the previous
 //!   module's rewritten `content`, so both appendices survive. shadcn runs
 //!   first so it scans the original tool output for the written path.
-//! - `tool/call`   → `shadcn_lint` → shadcn.
+//! - `tool/call`   → `shadcn_lint` → shadcn, `lsp_check` → lsp.
 //! - `command/run` → `/lens`, `/shadcn`, `/uv` routed to their owners;
 //!   `/lint` prints an overview.
+//!
+//! `lsp` (the former gray-lsp) has no hooks: it runs the project's own checker
+//! when the model asks. That can take minutes, so it answers from a thread and
+//! the hooks keep running meanwhile.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -27,6 +31,9 @@ mod parts;
 #[allow(dead_code)]
 #[path = "mods/lens.rs"]
 mod lens;
+#[allow(dead_code)]
+#[path = "mods/lsp.rs"]
+mod lsp;
 #[allow(dead_code)]
 #[path = "mods/shadcn.rs"]
 mod shadcn;
@@ -49,6 +56,11 @@ const PARTS: &[parts::Part] = &[
         name: "uv",
         default: true,
         description: "rewrite pip, poetry and venv commands to uv",
+    },
+    parts::Part {
+        name: "lsp",
+        default: false,
+        description: "the lsp_check tool: run the project's own type checker and list what it finds",
     },
 ];
 
@@ -85,6 +97,12 @@ fn manifest(parts: &parts::Parts) -> Value {
     if parts.on("uv") {
         commands.push("/uv");
         descriptions.insert("/uv".into(), json!("toggle rewriting pip and poetry to uv"));
+    }
+    if parts.on("lsp") {
+        let part = lsp::manifest();
+        tools.extend(part["tools"].as_array().into_iter().flatten().cloned());
+        commands.push("/lsp");
+        descriptions.insert("/lsp".into(), part["command_descriptions"]["/lsp"].clone());
     }
     let mut hooks: Vec<&str> = Vec::new();
     if parts.on("lens") || parts.on("uv") {
@@ -190,7 +208,7 @@ fn tool_after(state: &lens::State, req: &Value, parts: &parts::Parts) -> Value {
 /// `/lint` — merged-plugin overview.
 fn overview(parts: &parts::Parts) -> String {
     let mut lines: Vec<String> = vec![format!(
-        "gray-lint {} — one sidecar, three checkers:",
+        "gray-lint {} — one sidecar, every checker:",
         env!("CARGO_PKG_VERSION")
     )];
     if parts.on("lens") {
@@ -208,6 +226,12 @@ fn overview(parts: &parts::Parts) -> String {
     if parts.on("uv") {
         lines.push(
             "\x20 /uv       rewrite pip/poetry/`python -m venv` bash commands to uv (on|off|status)"
+                .into(),
+        );
+    }
+    if parts.on("lsp") {
+        lines.push(
+            "\x20 /lsp      which project checkers are installed + lsp_check tool (cargo, tsc, pyright, ruff, go)"
                 .into(),
         );
     }
@@ -241,6 +265,12 @@ fn handle(state: &lens::State, req: &Value, parts: &parts::Parts) -> (Option<Val
                 let (reply, _) = shadcn::handle_shadcn(req);
                 return (reply, false);
             }
+            if name == "lsp_check" && parts.on("lsp") {
+                return (
+                    Some(json!({ "id": id, "result": lsp::tool(&params) })),
+                    false,
+                );
+            }
             json!({ "content": format!("unknown tool {name}"), "is_error": true })
         }
         "command/run" => {
@@ -255,6 +285,9 @@ fn handle(state: &lens::State, req: &Value, parts: &parts::Parts) -> (Option<Val
                 "/lens" if parts.on("lens") => lens::handle_lens(state, req).0,
                 "/shadcn" if parts.on("shadcn-lint") => shadcn::handle_shadcn(req).0,
                 "/uv" if parts.on("uv") => uv::handle_uv(req).0,
+                "/lsp" if parts.on("lsp") => {
+                    Some(json!({ "id": id, "result": { "text": lsp::status() } }))
+                }
                 _ => {
                     let text = format!("unknown command {name} — try /lint");
                     return (Some(json!({ "id": id, "result": { "text": text } })), false);
@@ -277,6 +310,11 @@ fn main() -> std::io::Result<()> {
         println!("{}", manifest(&parts));
         return Ok(());
     }
+    // `gray lsp check` reaches a merged plugin with the part's name in front.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("lsp") && parts.on("lsp") {
+        std::process::exit(lsp::cli(&args[1..]));
+    }
     let state = lens::State {
         stash: Mutex::new(HashMap::new()),
     };
@@ -287,6 +325,18 @@ fn main() -> std::io::Result<()> {
         let Ok(req) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if parts.on("lsp")
+            && req["method"] == "tool/call"
+            && req["params"]["name"] == "lsp_check"
+            && let Some(id) = req.get("id").cloned()
+        {
+            std::thread::spawn(move || {
+                let reply = json!({ "id": id, "result": lsp::tool(&req["params"]) });
+                let mut stdout = std::io::stdout().lock();
+                let _ = writeln!(stdout, "{reply}").and_then(|()| stdout.flush());
+            });
+            continue;
+        }
         let (reply, exit) = handle(&state, &req, &parts);
         if let Some(reply) = reply {
             writeln!(stdout, "{reply}")?;
@@ -358,5 +408,50 @@ mod tests {
             let r = call(&s, "command/run", json!({"name": c, "argv": ["status"]}));
             assert!(r["result"]["text"].as_str().is_some(), "{c}: {r}");
         }
+    }
+
+    #[test]
+    fn lsp_is_offered_only_while_its_part_is_on() {
+        let off = manifest(&parts::Parts::with(&["lens", "shadcn-lint", "uv"]));
+        assert_eq!(off["tools"].as_array().unwrap().len(), 1);
+        assert!(!off["commands"].as_array().unwrap().contains(&json!("/lsp")));
+        assert!(PARTS.iter().any(|p| p.name == "lsp" && !p.default));
+
+        let on = parts::Parts::with(&["lsp"]);
+        let m = manifest(&on);
+        assert_eq!(m["tools"][0]["name"], "lsp_check");
+        assert_eq!(m["commands"], json!(["/lint", "/lsp"]));
+        assert_eq!(m["hooks"], json!([]));
+    }
+
+    #[test]
+    fn lsp_check_and_its_command_answer_here() {
+        let on = parts::Parts::with(&["lsp"]);
+        let empty = std::env::temp_dir().join(format!("gray-lint-lsp-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        let run = |method: &str, params: Value| {
+            handle(
+                &st(),
+                &json!({ "id": 1, "method": method, "params": params }),
+                &on,
+            )
+            .0
+            .unwrap()["result"]
+                .clone()
+        };
+        let r = run(
+            "tool/call",
+            json!({"name": "lsp_check", "args": {}, "session": {"cwd": empty}}),
+        );
+        assert_eq!(r["is_error"], true);
+        assert!(
+            r["content"]
+                .as_str()
+                .unwrap()
+                .contains("no project markers")
+        );
+        let r = run("command/run", json!({"name": "/lsp", "argv": []}));
+        assert!(r["text"].as_str().unwrap().contains("checkers available"));
+        let _ = std::fs::remove_dir_all(&empty);
     }
 }
